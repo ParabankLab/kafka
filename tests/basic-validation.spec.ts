@@ -82,9 +82,7 @@ test.describe('Basic Kafka Message Validation', () => {
         );
 
         // Find high-value orders (> 70) specifically belonging to this batch
-        const highValueOrders = consumer.findMessages(
-            (msg) => msg.key?.startsWith(batchId) && msg.value.amount > 70
-        );
+        const highValueOrders = consumer.findMessages((msg) => Boolean(msg.key?.startsWith(batchId)) && (msg.value.amount > 70));
 
         expect(highValueOrders).toHaveLength(2);
         expect(highValueOrders[0].value.amount).toBe(100);
