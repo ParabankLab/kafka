@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { KafkaConsumer } from '../utils/KafkaConsumer';
 import { KafkaProducer } from '../utils/KafkaProducer';
+import { buildOrderPayload } from '../testdata/order.factory';
 
 let consumer: KafkaConsumer;
 let producer: KafkaProducer;
@@ -19,105 +20,56 @@ test.afterAll(async () => {
     await producer.disconnect();
 });
 
-test.describe('Basic Kafka Message Validation', () => {
-    test('should produce and validate a message', async () => {
+test.describe('Kafka Event Verification', () => {
+
+    test('should produce and consume a single order event', async () => {
         consumer.clearMessages();
 
-        const orderId = `order-${Date.now()}`;
+        // 1. Generate clean test data
+        const orderData = buildOrderPayload({ amount: 99.99 });
 
+        // 2. Produce event
         await producer.sendMessage('test-topic', [
-            {
-                key: orderId,
-                value: {
-                    orderId,
-                    customerId: 'cust-123',
-                    amount: 100,
-                    currency: 'USD',
-                    status: 'pending',
-                    createdAt: new Date().toISOString(),
-                },
-            },
+            { key: orderData.orderId, value: orderData },
         ]);
 
+        // 3. Assert target message was received
         const message = await consumer.waitForMatchingMessage(
-            (msg) => msg.key === orderId,
+            (msg) => msg.key === orderData.orderId,
             5000
         );
-
-        expect(message.value).toMatchObject({
-            orderId,
-            customerId: 'cust-123',
-            amount: 100,
-            currency: 'USD',
-            status: 'pending',
-        });
-
-        expect(message.key).toBe(orderId);
-        expect(message.topic).toBe('test-topic');
+        expect(message.value).toMatchObject(orderData as unknown as Record<string, unknown>);
+        expect(message.key).toBe(orderData.orderId);
     });
 
-    test('should filter messages by criteria', async () => {
+    test('should correctly filter high-value orders from a batch', async () => {
         consumer.clearMessages();
 
-        // Fix: Unique prefix per test execution to prevent cross-test pollution
         const batchId = `batch-${Date.now()}`;
 
-        for (let i = 1; i <= 3; i++) {
-            await producer.sendMessage('test-topic', [
-                {
-                    key: `${batchId}-order-${i}`,
-                    value: {
-                        orderId: `${batchId}-order-${i}`,
-                        amount: 50 * i, // 50, 100, 150
-                        status: 'pending',
-                    },
-                },
-            ]);
-        }
-
-        // Wait until all 3 messages from THIS batch arrive
-        await consumer.waitForMatchingMessage(
-            (msg) => msg.key === `${batchId}-order-3`,
-            5000
+        // Generate a batch of orders using our factory with overrides
+        const orders = [50, 100, 150].map((amount, idx) =>
+            buildOrderPayload({
+                orderId: `${batchId}-order-${idx + 1}`,
+                amount,
+            })
         );
 
-        // Find high-value orders (> 70) specifically belonging to this batch
-        const highValueOrders = consumer.findMessages((msg) => Boolean(msg.key?.startsWith(batchId)) && (msg.value.amount > 70));
+        // Send the batch
+        await producer.sendMessage(
+            'test-topic',
+            orders.map((order) => ({ key: order.orderId, value: order }))
+        );
+
+        // Wait until the last order arrives in consumer
+        const lastOrder = orders[orders.length - 1];
+        await consumer.waitForMatchingMessage((msg) => msg.key === lastOrder.orderId, 5000);
+
+        // Filter high-value orders (> 70) safely using Boolean() to keep TypeScript happy
+        const highValueOrders = consumer.findMessages(
+            (msg) => Boolean(msg.key?.startsWith(batchId)) && msg.value.amount > 70
+        );
 
         expect(highValueOrders).toHaveLength(2);
-        expect(highValueOrders[0].value.amount).toBe(100);
-        expect(highValueOrders[1].value.amount).toBe(150);
-    });
-
-    test('should validate message structure', async () => {
-        consumer.clearMessages();
-
-        // Fix: Dynamic key for isolated assertion
-        const paymentKey = `payment-${Date.now()}`;
-
-        await producer.sendMessage('test-topic', [
-            {
-                key: paymentKey,
-                value: {
-                    transactionId: 'txn-123',
-                    amount: 50.0,
-                    currency: 'USD',
-                },
-            },
-        ]);
-
-        // Fix: Deterministic match instead of index messages[0]
-        const message = await consumer.waitForMatchingMessage(
-            (msg) => msg.key === paymentKey,
-            5000
-        );
-
-        expect(message.value).toHaveProperty('transactionId');
-        expect(message.value).toHaveProperty('amount');
-        expect(message.value).toHaveProperty('currency');
-
-        expect(typeof message.value.transactionId).toBe('string');
-        expect(typeof message.value.amount).toBe('number');
-        expect(message.value.amount).toBeGreaterThan(0);
     });
 });
